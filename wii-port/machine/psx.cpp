@@ -90,9 +90,11 @@ void Psx::Happen(int e) {
         if (blank) blank(*this);
         Irq(0);
         Plan(kShow, kLine * 22);
-        frames++;
+        frames++, m_blankAt = Now(), m_flipped = false;
         break;
-    case kShow: shown++; Show(); break;
+    case kShow: // (the game loads something first now and then, and is late to say: waited for, half a picture at most. A movie changes its picture when it will)
+        if (!m_flipped && !(m_dispmode & 16) && Now() - m_blankAt < uint64_t{kLine} * 150) { Plan(kShow, kLine * 2); break; }
+        shown++; Show(); break;
     case kCd: CdDeliver(); break;
     case kCdRead: CdSector(); break;
     case kTimer0: case kTimer1: case kTimer2: { const int i = e - kTimer0; if (m_t[i].mode & 0x30) { if (!m_t[i].fired || (m_t[i].mode & 0x40)) Irq(4 + i), Deliver(0xF2000000 + static_cast<uint32_t>(i), 2); m_t[i].fired = true; } TimerPlan(i); break; }
@@ -102,7 +104,7 @@ void Psx::Happen(int e) {
     }
 }
 // The code is at a place where it waits for the blank: on to whatever happens next
-bool Psx::Wait(uint32_t) { if ((m_waited = !m_waited) == false) return false; skipped++; cpu.cycles = std::max(cpu.cycles, cpu.budget); return true; }
+bool Psx::Wait(uint32_t) { if ((m_waited = !m_waited) == false) return false; skipped++; if (cpu.budget > cpu.cycles) idle += cpu.budget - cpu.cycles; cpu.cycles = std::max(cpu.cycles, cpu.budget); return true; }
 void Psx::Rfe() { uint32_t &s = cpu.cop0[12]; s = (s & ~0xFu) | (s >> 2 & 0xF); cpu.budget = 0; }
 void Psx::Sys() { // EnterCriticalSection, ExitCriticalSection
     uint32_t &s = cpu.cop0[12];

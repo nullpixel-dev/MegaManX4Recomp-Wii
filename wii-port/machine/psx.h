@@ -27,12 +27,12 @@ public:
     explicit Psx(Disc &d);
     ~Psx();
     bool Boot(std::string *problem);
-    void Frame();                 // from one picture shown to the next: 22 lines after the vertical blank begins, when the game has said which
+    void Frame();                 // from one picture shown to the next: 22 lines after the vertical blank begins, or when the game has said which if it is late
     uint16_t pads[2] = {0xFFFF, 0xFFFF}; bool plugged[2] = {true, false}; // the buttons, 0 held: SELECT L3 R3 START up right down left L2 R2 L1 R1 triangle circle cross square
     std::vector<int16_t> out;     // the frame's sound, pairs at 44,100
     uint8_t card[0x20000]; bool cardChanged = false; void FormatCard();
     bool stopped = false; std::string why;
-    uint64_t frames = 0, shown = 0, hops = 0, skipped = 0;
+    uint64_t frames = 0, shown = 0, hops = 0, skipped = 0, idle = 0;
     void (*log)(const char *) = nullptr; void Say(const char *f, ...);
     // the picture: what the video chip shows
     uint16_t *vram;               // 1024 x 512
@@ -60,7 +60,7 @@ private:
     uint32_t m_madr[7] = {}, m_bcr[7] = {}, m_chcr[7] = {}, m_dpcr = 0x07654321, m_dicr = 0; void Dma(int ch); void DmaDone(int ch);
     // the video chip
     uint32_t m_fifo[16]; int m_fn = 0, m_fneed = 0; int m_load = 0, m_lx = 0, m_ly = 0, m_lw = 0, m_lh = 0, m_li = 0, m_lj = 0; uint32_t Load(uint32_t a, uint32_t n); int m_store = 0, m_sx = 0, m_sy = 0, m_sw = 0, m_sh = 0, m_si = 0; bool m_poly = false; int m_rows = 240; uint32_t m_pcol = 0, m_pxy = 0; int m_pst = 0;
-    uint32_t m_mode = 0, m_tw = 0, m_read = 0, m_dispmode = 0, m_dmadir = 0, m_dispStart = 0; int m_cx0 = 0, m_cy0 = 0, m_cx1 = 0, m_cy1 = 0, m_ox = 0, m_oy = 0; bool m_maskSet = false, m_maskTest = false, m_field = false, m_gpuIrq = false;
+    uint32_t m_mode = 0, m_tw = 0, m_read = 0, m_dispmode = 0, m_dmadir = 0, m_dispStart = 0; int m_cx0 = 0, m_cy0 = 0, m_cx1 = 0, m_cy1 = 0, m_ox = 0, m_oy = 0; bool m_maskSet = false, m_maskTest = false, m_field = false, m_gpuIrq = false, m_flipped = false; uint64_t m_blankAt = 0;
     void Gp0(uint32_t v); void Gp1(uint32_t v); void Do(); uint32_t GpuRead(); uint32_t GpuStat();
     using V = PsxVertex;
     void Tri(V a, V b, V c, bool shade, bool tex, bool semi, bool raw, uint32_t clut, uint32_t page); void Rect(int x, int y, int w, int h, int u, int v, uint32_t col, bool tex, bool semi, bool raw, uint32_t clut); void Line(V a, V b, bool shade, bool semi);

@@ -10,8 +10,9 @@ unchanged; his readme is kept as [README.upstream.md](README.upstream.md).
 
 **No game data is included, and no translated game code. You supply your own disc.**
 
-> **Status, 23 December 2026:** it builds with devkitPPC. It has not been confirmed running on a real Wii yet. On a computer, the
-> same code boots, plays its movies, saves and loads, and enters every stage.
+> **Status, 23 December 2026:** it runs on a real Wii in 240p from a USB stick. The first boss is beaten and the game saves. Over 26,699
+> frames of that session no frame was late: about 4 to 4.5 ms of the 16.7 available in play, 14.3 at worst, in a movie. The later stages
+> have only been entered in tests on a computer, not played through on a Wii.
 
 **[How to build it](wii-port/BUILDING.md)**
 

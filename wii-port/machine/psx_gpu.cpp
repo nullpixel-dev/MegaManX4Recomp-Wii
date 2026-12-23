@@ -119,7 +119,7 @@ void Psx::Gp1(uint32_t v) {
     case 2: m_gpuIrq = false; break;
     case 3: dispOn = !(v & 1); break;
     case 4: m_dmadir = v & 3; break;
-    case 5: m_dispStart = v & 0x7FFFF; break;
+    case 5: if (m_dispStart != (v & 0x7FFFF)) { m_flipped = true; if (m_at[kShow] != ~0ull && !(m_dispmode & 16) && Now() - m_blankAt > uint64_t{kLine} * 22) Plan(kShow, 0); } m_dispStart = v & 0x7FFFF; break;
     case 7: { const int h = static_cast<int>(v >> 10 & 1023) - static_cast<int>(v & 1023); if (h > 0 && h <= 288) m_rows = h; break; }
     case 8: m_dispmode = v & 0xFF; break;
     case 0x10: switch (v & 15) { case 2: m_read = m_tw; break; case 3: m_read = static_cast<uint32_t>(m_cx0 | m_cy0 << 10); break; case 4: m_read = static_cast<uint32_t>(m_cx1 | m_cy1 << 10); break; case 5: m_read = (static_cast<uint32_t>(m_ox) & 0x7FF) | (static_cast<uint32_t>(m_oy) & 0x7FF) << 11; break; case 7: m_read = 2; break; default: break; } break;

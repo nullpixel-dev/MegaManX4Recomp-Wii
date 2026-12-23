@@ -1,5 +1,8 @@
 # Third-party notices
 
+This fork adds [`wii-port/`](wii-port), which is [GPL-3.0-only](wii-port/LICENSE) and not covered by the MIT license below. It uses
+none of the components in the table. A Wii build links devkitPro's libogc, wiiuse, libfat and newlib, under their own licenses.
+
 The root [MIT license](LICENSE) covers this project's original code and
 documentation. It does not relicense submodules, third-party code, Mega Man X4,
 recompiled game code or the game imagery in screenshots.

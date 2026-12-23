@@ -1,0 +1,7 @@
+gen/
+exe.bin
+build*/
+__pycache__/
+*.dol
+*.elf
+*.mcr

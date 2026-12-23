@@ -1,0 +1,13 @@
+{
+ "program": "exe.bin",
+ "base": "0x80010000",
+ "entry": "0x800DAE8C",
+ "code": [
+  "0x80012024",
+  "0x800EE40C"
+ ],
+ "waits": [
+  "0x800E4F20",
+  "0x800E4F6C"
+ ]
+}

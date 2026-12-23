@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// The Wii front end for Capcom's Mega Man X4 (PlayStation, 1997, US; Astro Arcade): the disc read from <home>/mmx4 (its .bin) by a
-// thread that keeps ahead of the game, the machine in machine/psx.h with the game's own code translated, its picture drawn by GX
-// as the game sends it (gx_psx.cpp), the sound at the DSP's own 48 kHz. No frame is ever skipped. Log: <home>/mmx4.log; the
-// memory card: <home>/mmx4.mcr, as emulators keep one.
+// The Wii front end for Capcom's Mega Man X4 and X5 (PlayStation, US; Astro Arcade), built once for each: the disc read from
+// <home>/mmx4 or mmx5 (its .bin) by a thread that keeps ahead of the game, the machine in machine/psx.h with the game's own code
+// translated, its picture drawn by GX as the game sends it (gx_psx.cpp), the sound at the DSP's own 48 kHz. No frame is ever skipped.
+// Log: <home>/mmx4.log; the memory card: <home>/mmx4.mcr, as emulators keep one (or mmx5).
 #include <fat.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -32,6 +32,16 @@
 size_t Mem2Used();
 size_t Mem2Peak();
 
+#ifdef PSX_MMX5
+#define ID "mmx5"
+#define NAME "Mega Man X5"
+constexpr PsxGame kGame = {"SLUS_013.34", "Mega Man X5's US disc (SLUS-01334)"};
+#else
+#define ID "mmx4"
+#define NAME "Mega Man X4"
+constexpr PsxGame kGame = {"SLUS_005.61", "Mega Man X4's US disc (SLUS-00561)"};
+#endif
+
 namespace {
 enum { kH = 240, kFb = 640 };
 void *g_xfbs[2];
@@ -48,7 +58,7 @@ void WriteHeld() {
     g_flush = false;
     const int n = g_heldN;
     if (!n) return;
-    if (FILE *f = fopen(HP("/mmx4.log"), "a")) {
+    if (FILE *f = fopen(HP("/" ID ".log"), "a")) {
         fwrite(g_held, 1, n, f);
         fclose(f);
     }
@@ -82,12 +92,12 @@ volatile bool g_saveNow, g_writing = true;
 lwp_t g_writer = LWP_THREAD_NULL;
 void SaveCard() { // (to a file beside the old one first: a stick pulled out half way costs neither)
     g_saveNow = false;
-    FILE *f = fopen(HP("/mmx4.new"), "wb");
+    FILE *f = fopen(HP("/" ID ".new"), "wb");
     if (!f) return;
     const bool good = fwrite(g_card, 1, sizeof g_card, f) == sizeof g_card;
     if (fclose(f) || !good) return;
-    remove(HP("/mmx4.mcr"));
-    rename(HP("/mmx4.new"), HP("/mmx4.mcr"));
+    remove(HP("/" ID ".mcr"));
+    rename(HP("/" ID ".new"), HP("/" ID ".mcr"));
 }
 
 // ---- the disc: a place in the .bin, read ahead by a thread ----
@@ -468,15 +478,15 @@ void ReadInputs(Psx &m) { // (one player: every controller plays)
     m.pads[0] = static_cast<uint16_t>(~b);
 }
 
-// The largest .bin of <home>/mmx4
+// The largest .bin of the game's folder
 std::string FindBin() {
     std::string found;
     off_t most = 0;
-    if (DIR *d = opendir(HP("/mmx4"))) {
+    if (DIR *d = opendir(HP("/" ID))) {
         while (dirent *e = readdir(d)) {
             const size_t n = strlen(e->d_name);
             if (e->d_name[0] == '.' || n < 5 || (strcasecmp(e->d_name + n - 4, ".bin") && strcasecmp(e->d_name + n - 4, ".img"))) continue;
-            const std::string p = std::string(HP("/mmx4/")) + e->d_name;
+            const std::string p = std::string(HP("/" ID "/")) + e->d_name;
             struct stat st;
             if (!stat(p.c_str(), &st) && st.st_size > most) most = st.st_size, found = p;
         }
@@ -492,7 +502,7 @@ void *Main(void *) {
     InitHome();
     astropad::g_keepUsb = strcmp(g_dev, "usb:") == 0;
     mkdir(HP(""), 0777);
-    mkdir(HP("/mmx4"), 0777);
+    mkdir(HP("/" ID), 0777);
     ReadCfg();
     VideoStart();
     PAD_Init();
@@ -500,14 +510,14 @@ void *Main(void *) {
     WPAD_SetDataFormat(WPAD_CHAN_ALL, WPAD_FMT_BTNS_ACC);
     VIDEO_SetPostRetraceCallback(Retraced);
     SYS_SetPowerCallback(PowerCb);
-    printf("Mega Man X4 for the Wii\n\n");
-    Log("---- build %s %s ---- Mega Man X4 (Capcom, PlayStation), MEM1 arena %u KB, MEM2 free %u KB", __DATE__, __TIME__,
+    printf(NAME " for the Wii\n\n");
+    Log("---- build %s %s ---- " NAME " (Capcom, PlayStation), MEM1 arena %u KB, MEM2 free %u KB", __DATE__, __TIME__,
         static_cast<unsigned>((reinterpret_cast<u32>(SYS_GetArena1Hi()) - reinterpret_cast<u32>(SYS_GetArena1Lo())) >> 10),
         static_cast<unsigned>((reinterpret_cast<u32>(SYS_GetArena2Hi()) - reinterpret_cast<u32>(SYS_GetArena2Lo())) >> 10));
 
     const std::string bin = FindBin();
     if (bin.empty()) {
-        Log("No disc: put Mega Man X4's .bin (PlayStation, US) in %s/mmx4", g_home);
+        Log("No disc: put " NAME "'s .bin (PlayStation, US) in %s/" ID, g_home);
         WaitHome();
     }
     if (!g_disc.Open(bin.c_str())) {
@@ -515,9 +525,9 @@ void *Main(void *) {
         WaitHome();
     }
     Log("disc: %s, %u sectors", bin.c_str(), static_cast<unsigned>(g_disc.sectors));
-    static Psx m(g_disc); // (in MEM1, its memory with it)
+    static Psx m(g_disc, kGame); // (in MEM1, its memory with it)
     m.log = [](const char *t) { Log("%s", t); };
-    if (FILE *f = fopen(HP("/mmx4.mcr"), "rb")) {
+    if (FILE *f = fopen(HP("/" ID ".mcr"), "rb")) {
         if (fread(m.card, 1, sizeof m.card, f) != sizeof m.card) memset(m.card, 0, sizeof m.card);
         else Log("the memory card's file read");
         fclose(f);
@@ -586,9 +596,9 @@ void *Main(void *) {
             if (n && now - retrace > 1) missed += now - retrace - 1;
             retrace = now;
             if (++n % 300 == 0) {
-                Log("frame %u: game %u us (worst %u), gpu %u, rest %u; worst frame %u, %u over, %u refreshes missed; %u pieces, %u runs, %u vertices, %u texture pages and %u waits in all; code entered %u times; disc: %u sectors, %u seeks, slowest %u us, %u failed, waited for %u; audio ring %u, dry %u of %u", n,
+                Log("frame %u: game %u us (worst %u), gpu %u, rest %u; worst frame %u, %u over, %u refreshes missed; %u pieces, %u runs, %u vertices, %u texture pages and %u waits in all; code entered %u times%s; disc: %u sectors, %u seeks, slowest %u us, %u failed, waited for %u; audio ring %u, dry %u of %u", n,
                     Us(sumRun) / 300, Us(worstRun), Us(sumGpu) / 300, Us(sumRest) / 300, Us(worst), over, missed,
-                    static_cast<unsigned>((m.prims - prims) / 300), static_cast<unsigned>((scene->runs - runs) / 300), static_cast<unsigned>((scene->verts - verts) / 300), static_cast<unsigned>(scene->pages - pages), static_cast<unsigned>(scene->waits - waits), static_cast<unsigned>((m.hops - hops) / 300),
+                    static_cast<unsigned>((m.prims - prims) / 300), static_cast<unsigned>((scene->runs - runs) / 300), static_cast<unsigned>((scene->verts - verts) / 300), static_cast<unsigned>(scene->pages - pages), static_cast<unsigned>(scene->waits - waits), static_cast<unsigned>((m.hops - hops) / 300), m.walked ? " (some not translated)" : "",
                     g_disc.read_, g_disc.seeks, g_disc.worst, g_disc.bad, g_disc.waits, g_head - g_tail, g_dry, g_blocks);
                 prims = m.prims, runs = scene->runs, verts = scene->verts, pages = scene->pages, waits = scene->waits, hops = m.hops, g_disc.worst = 0;
                 sumRun = sumGpu = sumRest = worstRun = worst = 0;

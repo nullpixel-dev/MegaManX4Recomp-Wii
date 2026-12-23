@@ -1,7 +1,9 @@
 gen/
-exe.bin
+work/
 build*/
 __pycache__/
 *.dol
 *.elf
 *.mcr
+/x4
+/x5

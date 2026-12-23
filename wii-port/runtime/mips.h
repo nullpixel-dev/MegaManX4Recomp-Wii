@@ -16,7 +16,11 @@ struct Cpu {
 using NativeFn = void (*)(Cpu &);
 struct NativeEntry { uint32_t address; NativeFn fn; };
 extern const NativeEntry kEntries[];
-extern const uint32_t kEntryCount;
+extern const uint32_t kEntryCount, kCode[2]; // (where the program's own code can be)
+// A piece of code the game loads from the disc while it runs, over others: known by its first word, sure when all its code is there
+struct NativeOverlay { int number; uint32_t base, size, first, sum; const NativeEntry *entries; uint32_t count; const uint32_t *code; uint32_t runs; };
+extern const NativeOverlay kOverlays[];
+extern const uint32_t kOverlayCount;
 [[noreturn]] void NotHere(Cpu &c, uint32_t routine);
 bool Waits(Cpu &c, uint32_t address);
 void Syscall(Cpu &c), Break(Cpu &c), Rfe(Cpu &c), SetCop0(Cpu &c, int n, uint32_t v);

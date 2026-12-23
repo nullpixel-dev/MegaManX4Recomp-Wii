@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Mega Man X4 drawn by the Wii's GX as the game sends its picture (machine/psx_scene.h). The CPU makes no pixel, a movie's apart.
+// Mega Man X4 and X5 drawn by the Wii's GX as the game sends its picture (machine/psx_scene.h). The CPU makes no pixel, a movie's apart.
 #include "gx_psx.h"
 #include <gccore.h>
 #include <malloc.h>
 #include <string.h>
 #include <new>
 namespace {
-enum { kSlots = 512 }; // (places for a set of 16 colours in the texture memory's last 256 KB)
-GXTlutRegion g_regions[kSlots];
-GXTlutRegion *Region(u32 name) { return &g_regions[name & (kSlots - 1)]; }
-GXTexObj g_page[32], g_film;
+enum { kSlots = 384, kWideSlots = 8 }; // (places in the texture memory's last 256 KB for sets of 16 colours, then of 256)
+GXTlutRegion g_regions[kSlots + kWideSlots];
+GXTlutRegion *Region(u32 name) { return &g_regions[name]; }
+GXTexObj g_page[2][32], g_film;
 uint8_t *g_filmPixels;
 
 class GxScene final : public PsxScene {
@@ -38,7 +38,7 @@ public:
     u32 vertices = 0;
 
 private:
-    int16_t m_slot[kColours], m_in[kSlots]; int m_next = 0;  // where a set of colours is, what a place has
+    int16_t m_slot[kColours + kWideColours], m_in[kSlots + kWideSlots]; int m_next[2] = {};  // where a set of colours is, what a place has
     int m_kind = -1, m_blend = -1; uint32_t m_texture = ~0u; // what the chip is set to
     int m_area[4] = {0, 0, 319, 239};
     void Scissor() {
@@ -83,29 +83,29 @@ private:
         default: GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_CLEAR); break;
         }
     }
-    void Texture(int page, int pal) {
+    void Texture(int page, bool wide, int pal) {
         int s = m_slot[pal];
         if (s < 0) { // (a place for these colours, the one given longest ago)
-            s = m_next, m_next = (m_next + 1) & (kSlots - 1);
+            s = wide ? kSlots + m_next[1] : m_next[0], m_next[wide] = (m_next[wide] + 1) % (wide ? kWideSlots : kSlots);
             if (m_in[s] >= 0) m_slot[m_in[s]] = -1;
             m_in[s] = static_cast<int16_t>(pal), m_slot[pal] = static_cast<int16_t>(s);
             GXTlutObj t;
-            GX_InitTlutObj(&t, m_colours + pal * 32, GX_TL_RGB5A3, 16);
+            GX_InitTlutObj(&t, m_colours + ColoursAt(pal), GX_TL_RGB5A3, wide ? 256 : 16);
             GX_LoadTlut(&t, static_cast<u32>(s));
             m_texture = ~0u;
         }
-        const uint32_t want = static_cast<uint32_t>(page) << 16 | static_cast<uint32_t>(s);
+        const uint32_t want = static_cast<uint32_t>(page + (wide ? 32 : 0)) << 16 | static_cast<uint32_t>(s);
         if (want == m_texture) return;
         m_texture = want;
-        GX_InitTexObjTlut(&g_page[page], static_cast<u32>(s));
-        GX_LoadTexObj(&g_page[page], GX_TEXMAP0);
+        GX_InitTexObjTlut(&g_page[wide][page], static_cast<u32>(s));
+        GX_LoadTexObj(&g_page[wide][page], GX_TEXMAP0);
     }
     void Run(const State &s, const Vertex *v, int n) override {
         Kind(s.tex);
         Over(s.blend);
         vertices += static_cast<u32>(n);
         if (s.tex) {
-            Texture(s.page, s.pal);
+            Texture(s.page, s.wide, s.pal);
             GX_Begin(s.quads ? GX_QUADS : GX_TRIANGLES, GX_VTXFMT1, static_cast<u16>(n));
             for (const Vertex *e = v + n; v != e; v++) GX_Position2s16(v->x, v->y), GX_TexCoord2s16(v->u, v->v);
         } else {
@@ -128,7 +128,7 @@ private:
     void Wait() override { GX_DrawDone(); }
     void Changed(uint8_t *p, int bytes) override {
         DCFlushRange(p, static_cast<u32>(bytes));
-        if (p >= m_colours && p < m_colours + kColours * 32) { const int s = m_slot[(p - m_colours) / 32]; if (s >= 0) m_in[s] = -1, m_slot[(p - m_colours) / 32] = -1; }
+        if (p >= m_colours && p < m_colours + kColourBytes) { const int at = static_cast<int>(p - m_colours), k = at < kColours * 32 ? at / 32 : kColours + (at - kColours * 32) / 512, s = m_slot[k]; if (s >= 0) m_in[s] = -1, m_slot[k] = -1; }
         else GX_InvalidateTexAll();
     }
 };
@@ -136,17 +136,20 @@ GxScene *g_scene;
 } // namespace
 
 PsxScene *GxPsxInit(Psx &m) {
-    auto *sheet = static_cast<uint8_t *>(memalign(32, 32 * PsxScene::kPageBytes)), *colours = static_cast<uint8_t *>(memalign(32, PsxScene::kColours * 32));
+    auto *sheet = static_cast<uint8_t *>(memalign(32, PsxScene::kSheetBytes)), *colours = static_cast<uint8_t *>(memalign(32, PsxScene::kColourBytes));
     g_filmPixels = static_cast<uint8_t *>(memalign(32, 320 * 240 * 4));
     void *p = memalign(32, sizeof(GxScene));
     if (!sheet || !colours || !g_filmPixels || !p) return nullptr;
-    memset(sheet, 0, 32 * PsxScene::kPageBytes);
-    DCFlushRange(sheet, 32 * PsxScene::kPageBytes);
+    memset(sheet, 0, PsxScene::kSheetBytes);
+    DCFlushRange(sheet, PsxScene::kSheetBytes);
     for (int i = 0; i < kSlots; i++) GX_InitTlutRegion(&g_regions[i], 0xC0000 + static_cast<u32>(i) * 512, GX_TLUT_16);
+    for (int i = 0; i < kWideSlots; i++) GX_InitTlutRegion(&g_regions[kSlots + i], 0xC0000 + kSlots * 512 + static_cast<u32>(i) * 8192, GX_TLUT_256);
     GX_SetTlutRegionCallback(Region);
     for (int i = 0; i < 32; i++) {
-        GX_InitTexObjCI(&g_page[i], sheet + i * PsxScene::kPageBytes, 256, 256, GX_TF_CI4, GX_REPEAT, GX_REPEAT, GX_FALSE, 0);
-        GX_InitTexObjFilterMode(&g_page[i], GX_NEAR, GX_NEAR);
+        GX_InitTexObjCI(&g_page[0][i], sheet + i * PsxScene::kPageBytes, 256, 256, GX_TF_CI4, GX_REPEAT, GX_REPEAT, GX_FALSE, 0);
+        GX_InitTexObjCI(&g_page[1][i], sheet + 32 * PsxScene::kPageBytes + i * PsxScene::kWidePage, 256, 256, GX_TF_CI8, GX_REPEAT, GX_REPEAT, GX_FALSE, 0);
+        GX_InitTexObjFilterMode(&g_page[0][i], GX_NEAR, GX_NEAR);
+        GX_InitTexObjFilterMode(&g_page[1][i], GX_NEAR, GX_NEAR);
     }
     GX_InitTexObj(&g_film, g_filmPixels, 320, 240, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
     GX_InitTexObjFilterMode(&g_film, GX_NEAR, GX_NEAR);

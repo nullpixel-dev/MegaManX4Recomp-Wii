@@ -13,7 +13,7 @@ struct Psx::Spu {
     uint32_t endx = 0, to = 0, echoAt = 0; int noise = 1, noiseT = 0; bool irq = false; int echoL = 0, echoR = 0, half = 0, inL = 0, inR = 0; int32_t prev[kChunk]; int32_t xl = 0, xr = 0, yl = 0, yr = 0;
     uint16_t R(uint32_t a) const { return reg[(a & 0x3FF) >> 1]; }
 };
-Psx::Psx(Disc &d) : m_disc(d), vram(new uint16_t[1024 * 512]), spu(new Spu) { std::memset(spu->mem, 0, sizeof spu->mem), std::memset(spu->reg, 0, sizeof spu->reg); std::memset(card, 0, sizeof card); }
+Psx::Psx(Disc &d, const PsxGame &g) : vram(new uint16_t[1024 * 512]), m_disc(d), m_game(g), spu(new Spu) { std::memset(spu->mem, 0, sizeof spu->mem), std::memset(spu->reg, 0, sizeof spu->reg); std::memset(card, 0, sizeof card); }
 Psx::~Psx() { delete[] vram; }
 static inline void Step(Psx *, int &level, int &wait, bool expo, bool down, int shift, int step) {
     int cyc = 1 << std::max(0, shift - 11), st = (down ? step - 8 : 7 - step) * (1 << std::max(0, 11 - shift));

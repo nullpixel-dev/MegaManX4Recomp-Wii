@@ -19,12 +19,13 @@ struct PsxPainter {
     virtual void Rect(int x, int y, int w, int h, int u, int v, uint32_t colour, bool tex, bool semi, bool raw, uint32_t clut, uint32_t mode) = 0;
     virtual void Wrote(int x, int y, int w, int h) = 0;                   // the video memory written from outside
 };
+struct PsxGame { const char *program, *disc; }; // its program's file on the disc, what to call the disc
 class Psx {
 public:
     PsxPainter *painter = nullptr;
     void (*blank)(Psx &) = nullptr;   // the vertical blank begins: the pads are read after this
     static constexpr uint32_t kClock = 33868800, kLine = 2146, kLines = 263;
-    explicit Psx(Disc &d);
+    Psx(Disc &d, const PsxGame &g);
     ~Psx();
     bool Boot(std::string *problem);
     void Frame();                 // from one picture shown to the next: 22 lines after the vertical blank begins, or when the game has said which if it is late
@@ -32,7 +33,7 @@ public:
     std::vector<int16_t> out;     // the frame's sound, pairs at 44,100
     uint8_t card[0x20000]; bool cardChanged = false; void FormatCard();
     bool stopped = false; std::string why;
-    uint64_t frames = 0, shown = 0, hops = 0, skipped = 0, idle = 0;
+    uint64_t frames = 0, shown = 0, hops = 0, skipped = 0, idle = 0, walked = 0, pieces = 0;
     void (*log)(const char *) = nullptr; void Say(const char *f, ...);
     // the picture: what the video chip shows
     uint16_t *vram;               // 1024 x 512
@@ -46,12 +47,12 @@ public:
     uint32_t In(uint32_t a, int size); void Out(uint32_t a, uint32_t v, int size);
     void Rfe(); void Sys(); bool Wait(uint32_t a);
 private:
-    Disc &m_disc;
+    Disc &m_disc; PsxGame m_game;
     uint32_t m_istat = 0, m_imask = 0; void Irq(int n) { m_istat |= 1u << n; if (Pending()) cpu.budget = 0; }
     bool Pending() const { return (m_istat & m_imask) && (cpu.cop0[12] & 0x401) == 0x401; }
     uint64_t m_now = 0; uint64_t Now() const { return cpu.cycles; }
     // the scheduler
-    enum { kVblank, kCd, kCdRead, kSpu, kTimer0, kTimer1, kTimer2, kMdec, kCardEv, kShow, kEvents };
+    enum { kVblank, kCd, kCdRead, kSpu, kTimer0, kTimer1, kTimer2, kMdec, kCardEv, kShow, kSio, kEvents };
     uint64_t m_at[kEvents]; void Plan(int e, uint64_t after) { m_at[e] = Now() + after; if (m_at[e] < cpu.budget) cpu.budget = m_at[e]; }
     void RunUntil(uint64_t t); void Happen(int e);
     // timers
@@ -74,11 +75,12 @@ private:
     // the movie decoder
     struct Mdec { uint32_t cmd = 0; int left = 0; std::vector<uint16_t> in; std::vector<uint32_t> outq; size_t oat = 0; uint8_t qy[64] = {}, quv[64] = {}; int16_t scale[64] = {}; std::vector<uint32_t> w; size_t at = 0; int m[64] = {}; bool outOn = false, inOn = false; } mdec; void MdecIn(uint32_t v); void MdecRun(size_t want); bool Block(size_t &i, size_t n, int *b, const uint8_t *q); void MdecPump();
     // the controllers' port
-    uint8_t m_sioData = 0xFF; int m_sioState = 0; uint16_t m_sioCtrl = 0, m_sioStat = 5, m_sioMode = 0, m_sioBaud = 0; void SioByte(uint8_t v);
+    uint8_t m_sioData = 0xFF; int m_sioState = 0; uint16_t m_sioCtrl = 0, m_sioStat = 5, m_sioMode = 0, m_sioBaud = 0; void SioByte(uint8_t v); void SioNow(); uint8_t m_sioIn = 0xFF; uint64_t m_sioAt = 0, m_ackAt = 0;
+    struct Pad { uint8_t cmd = 0, analog = 0, config = 0, next = 0, map[6] = {255, 255, 255, 255, 255, 255}, out[6] = {}; int n = 0, len = 2; } m_pads[2];
     // the BIOS
     struct Event { uint32_t cls = 0, spec = 0, mode = 0, func = 0; int state = 0; } m_ev[32]; void Deliver(uint32_t cls, uint32_t spec);
     struct Thread { uint32_t r[32], hi, lo, pc, sr; bool used = false; } m_th[8]; int m_cur = 0; void Save(Thread &t); void Load(const Thread &t);
     uint32_t m_hook = 0, m_chain[4] = {}; uint32_t m_padBuf[2] = {}, m_padLen[2] = {}; bool m_padOn = false; void Exception(); uint32_t Guest(uint32_t pc, uint32_t a0 = 0, uint32_t a1 = 0); void Bios(char table, uint32_t fn);
-    struct File { bool open = false; int block = 0, pos = 0, size = 0; bool async = false; uint32_t mode = 0; } m_file[16]; int CardFind(const char *n); std::string Str(uint32_t a); int m_dir = 0; uint32_t m_cardSaid = 4; std::string m_pat; bool m_inEx = false, m_waited = false; bool m_clearVb = true;
+    struct File { bool open = false; int block = 0, pos = 0, size = 0; bool async = false; uint32_t mode = 0; } m_file[16]; int CardFind(const char *n); std::string Str(uint32_t a); int m_dir = 0; uint32_t m_cardSaid = 4, m_rand = 0; std::string m_pat; bool m_inEx = false, m_waited = false; bool m_clearVb = true;
     void Unknown(const char *what, uint32_t a, uint32_t v); int m_told = 0;
 };

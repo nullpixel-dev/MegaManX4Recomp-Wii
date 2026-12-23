@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The board: memory, interrupts, timers, DMA, the CD drive, the controllers, and the BIOS's stand-in
 #include "psx.h"
+#include "../runtime/step_mips.h"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -8,9 +9,56 @@
 
 static Psx *g_psx;
 void (*g_instead)(Cpu &); // (a check's: the same code another way)
-static NativeFn g_code[0x800EE410 / 4 - 0x80010000 / 4];
-constexpr uint32_t kFrom = 0x80010000, kTo = 0x800EE410, kBack = 0x80000040; // (kBack: where a routine called from here returns to)
-NativeFn Find(uint32_t pc) { return pc - kFrom < kTo - kFrom && !(pc & 3) ? g_code[(pc - kFrom) / 4] : nullptr; }
+constexpr uint32_t kBack = 0x80000040; // (where a routine called from here returns to)
+// Where a routine is: the program's own by its address, and those of the pieces loaded over one another where they are now
+static std::vector<NativeFn> g_code, g_late; static uint32_t g_lateLo, g_lateHi; static std::vector<int8_t> g_piece;
+static uint32_t g_wait[4]; static int g_waits; static bool g_loaded; // (places something was loaded to that has not been looked at)
+static uint32_t Sum(const NativeOverlay &o, const uint8_t *ram) { uint32_t h = 0x811C9DC5; for (uint32_t r = 0; r < o.runs; r++) for (uint32_t a = o.code[2 * r]; a < o.code[2 * r + 1]; a += 4) h = (h ^ L32(ram + (a & 0x1FFFFF))) * 0x01000193; return h; }
+static void Loaded(uint32_t a, uint32_t bytes) { // written from the disc
+    a |= 0x80000000u; if (!kOverlayCount || a >= g_lateHi || a + bytes <= g_lateLo) return;
+    for (uint32_t p = std::max(a, g_lateLo) & ~3u; p < std::min(a + bytes, g_lateHi); p += 4) g_late[(p - g_lateLo) / 4] = nullptr;
+    for (uint32_t i = 0; i < kOverlayCount; i++) { const uint32_t b = kOverlays[i].base; if (b < a || b >= a + bytes) continue; bool in = false; for (int k = 0; k < g_waits; k++) in |= g_wait[k] == b; if (!in && g_waits < 4) g_wait[g_waits++] = b; }
+    g_loaded = g_waits != 0;
+}
+static void Look() {
+    g_loaded = false;
+    for (int k = 0; k < g_waits; k++) {
+        const uint32_t first = L32(g_psx->ram + (g_wait[k] & 0x1FFFFF)); const NativeOverlay *o = nullptr;
+        for (uint32_t i = 0; i < kOverlayCount; i++) if (kOverlays[i].base == g_wait[k] && kOverlays[i].first == first) o = &kOverlays[i];
+        if (!o || Sum(*o, g_psx->ram) != o->sum) continue; // (not all of it yet)
+        for (uint32_t p = o->base; p < o->base + o->size; p += 4) g_late[(p - g_lateLo) / 4] = nullptr, g_piece[(p - g_lateLo) / 4] = static_cast<int8_t>(o->number);
+        for (uint32_t i = 0; i < o->count; i++) g_late[(o->entries[i].address - g_lateLo) / 4] = o->entries[i].fn;
+        g_psx->Say("piece %d of the program in at %08X", o->number, o->base); g_psx->pieces++;
+        g_wait[k--] = g_wait[--g_waits];
+    }
+}
+int OverlayAt(uint32_t pc) { return pc - g_lateLo < g_lateHi - g_lateLo ? g_piece[(pc - g_lateLo) / 4] : -1; }
+NativeFn Find(uint32_t pc) {
+    if (pc & 3) return nullptr;
+    if (pc - kCode[0] < kCode[1] - kCode[0]) return g_code[(pc - kCode[0]) / 4];
+    if (pc - g_lateLo < g_lateHi - g_lateLo) { if (g_loaded) Look(); return g_late[(pc - g_lateLo) / 4]; }
+    return nullptr;
+}
+// Code that was not found when the rest was translated: an instruction at a time, to a place that was. Kept in the log
+static void Walk(Cpu &c) {
+    for (int n = 0; n < 4000 && c.cycles < c.budget; n++) {
+        if (n && Find(c.pc)) return;
+        const uint32_t v = M32(c, c.pc), op = v >> 26, s = c.r[v >> 21 & 31], t = c.r[v >> 16 & 31], fn = v & 63; const int32_t x = static_cast<int32_t>(s);
+        c.cycles += 2;
+        bool go = false, link = false; uint32_t to = c.pc + 4 + (static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v))) << 2);
+        if (op == 1) go = v >> 16 & 1 ? x >= 0 : x < 0, link = v >> 20 & 1;
+        else if (op >= 4 && op < 8) go = op == 4 ? s == t : op == 5 ? s != t : op == 6 ? x <= 0 : x > 0;
+        else if (op == 2 || op == 3) go = true, link = op == 3, to = (c.pc & 0xF0000000) | (v & 0x3FFFFFF) << 2;
+        else if (!op && (fn == 8 || fn == 9)) go = true, link = fn == 9, to = s;
+        else if (!op && fn == 12) { Syscall(c); return; }
+        else if (!op && fn == 13) { Break(c); return; }
+        else { One(c, v); c.pc += 4; if (op == 16) return; continue; }
+        if (link) c.r[op ? 31 : v >> 11 & 31] = c.pc + 8;
+        One(c, M32(c, c.pc + 4)); c.cycles += 2; c.pc = go ? to : c.pc + 8;
+        if (go && c.pc == kBack) return;
+        const uint32_t p = c.pc & 0x1FFFFFFF; if (p < 0x10000 || p >= 0x200000) return;
+    }
+}
 void NotHere(Cpu &c, uint32_t f) { std::fprintf(stderr, "routine %08X entered at %08X, where it has no block\n", static_cast<unsigned>(f), static_cast<unsigned>(c.pc)); std::abort(); }
 uint32_t I8(Cpu &, uint32_t a) { return g_psx->In(a, 1) & 0xFF; }
 uint32_t I16(Cpu &, uint32_t a) { return g_psx->In(a, 2) & 0xFFFF; }
@@ -32,7 +80,11 @@ void Psx::Unknown(const char *what, uint32_t a, uint32_t v) { if (m_told++ < 60)
 
 bool Psx::Boot(std::string *problem) {
     g_psx = this;
-    for (uint32_t i = 0; i < kEntryCount; i++) g_code[(kEntries[i].address - kFrom) / 4] = kEntries[i].fn;
+    g_code.assign((kCode[1] - kCode[0]) / 4, nullptr);
+    for (uint32_t i = 0; i < kEntryCount; i++) g_code[(kEntries[i].address - kCode[0]) / 4] = kEntries[i].fn;
+    g_lateLo = kOverlayCount ? ~0u : 0, g_lateHi = 0;
+    for (uint32_t i = 0; i < kOverlayCount; i++) g_lateLo = std::min(g_lateLo, kOverlays[i].base), g_lateHi = std::max(g_lateHi, kOverlays[i].base + ((kOverlays[i].size + 3) & ~3u));
+    g_late.assign((g_lateHi - g_lateLo) / 4, nullptr), g_piece.assign((g_lateHi - g_lateLo) / 4, -1), g_waits = 0;
     std::memset(ram, 0, sizeof ram), std::memset(pad, 0, sizeof pad), std::memset(vram, 0, 1024 * 512 * 2);
     cpu.ram = ram, cpu.pad = pad;
     // the program: found by the disc's own directory
@@ -41,12 +93,13 @@ bool Psx::Boot(std::string *problem) {
     if (!sector(16, s) || std::memcmp(s + 1, "CD001", 5)) { *problem = "not a PlayStation disc"; return false; }
     uint32_t lba = L32(s + 158), at = 0, size = 0;
     if (!sector(lba, s)) return false;
-    for (uint32_t o = 0; o < 2048 && s[o]; o += s[o]) if (s[o + 32] >= 11 && !std::memcmp(s + o + 33, "SLUS_005.61", 11)) at = L32(s + o + 2), size = L32(s + o + 10);
-    if (!at) { *problem = "not Mega Man X4's US disc (SLUS-00561)"; return false; }
+    for (uint32_t o = 0; o < 2048 && s[o]; o += s[o]) if (s[o + 32] >= 11 && !std::memcmp(s + o + 33, m_game.program, 11)) at = L32(s + o + 2), size = L32(s + o + 10);
+    if (!at) { *problem = std::string("not ") + m_game.disc; return false; }
     sector(at, s);
-    if (L32(s + 16) != 0x800DAE8C || L32(s + 24) != kFrom) { *problem = "the program on the disc is another"; return false; }
-    for (uint32_t i = 1; i * 2048 < size; i++) if (!sector(at + i, ram + 0x10000 + (i - 1) * 2048)) { *problem = "the program could not be read"; return false; }
-    cpu.pc = 0x800DAE8C;
+    const uint32_t entry = L32(s + 16), to = L32(s + 24) & 0x1FFFFF;
+    if (std::memcmp(s, "PS-X EXE", 8) || !Find(entry) || to + size > 0x200000) { *problem = "the program on the disc is another"; return false; }
+    for (uint32_t i = 1; i * 2048 < size; i++) if (!sector(at + i, ram + to + (i - 1) * 2048)) { *problem = "the program could not be read"; return false; }
+    cpu.pc = entry;
     cpu.r[29] = cpu.r[30] = 0x801FFF00;
     cpu.r[4] = 1;
     cpu.cop0[12] = 0x40000000 | 0x401;
@@ -56,6 +109,7 @@ bool Psx::Boot(std::string *problem) {
     if (std::memcmp(card, "MC", 2)) FormatCard();
     // the tables GetB0Table and GetC0Table give: to somewhere harmless
     for (uint32_t i = 0; i < 0x180; i++) P32(ram + 0x8000 + i * 4, 0x80009000);
+    P32(ram + 0x150, 0x8000B000), P32(ram + 0x154, 0x50), P32(ram + 0xB000, 0x8000B080), std::memcpy(ram + 0xB080, "bu", 3); // (its list of devices: the memory card, which the library looks for)
     P32(ram + 0x100, 0x8000A000), P32(ram + 0x108, 0x8000A100), P32(ram + 0x110, 0x8000A200), P32(ram + 0xA100, 0x8000A100);
     return true;
 }
@@ -73,6 +127,7 @@ void Psx::RunUntil(uint64_t t) {
         else if (p == 0xA0 || p == 0xB0 || p == 0xC0) Bios(static_cast<char>('A' + ((p >> 4) - 10)), cpu.r[9] & 0xFF);
         else if (cpu.pc == kBack) return;
         else if (p - 0x9000 < 0x1000) cpu.pc = cpu.r[31]; // (two routines inside the BIOS the library looks up for itself: the pads' reading on and off)
+        else if (p >= 0x10000 && p < 0x200000 && !(p & 3)) { if (walked++ < 200) Say("not translated: %08X (from %08X)", cpu.pc, cpu.r[31]); Walk(cpu); }
         else { stopped = true; char b[80]; snprintf(b, sizeof b, "no code at %08X (from %08X)", cpu.pc, cpu.r[31]); why = b; }
     }
 }
@@ -99,6 +154,7 @@ void Psx::Happen(int e) {
     case kCdRead: CdSector(); break;
     case kTimer0: case kTimer1: case kTimer2: { const int i = e - kTimer0; if (m_t[i].mode & 0x30) { if (!m_t[i].fired || (m_t[i].mode & 0x40)) Irq(4 + i), Deliver(0xF2000000 + static_cast<uint32_t>(i), 2); m_t[i].fired = true; } TimerPlan(i); break; }
     case kMdec: MdecPump(); break;
+    case kSio: SioNow(); break;
     case kCardEv: Deliver(0xF4000001, m_cardSaid); Deliver(0xF0000011, m_cardSaid); m_cardSaid = 4; break; // (no card in the second slot: nothing answers)
     default: break;
     }
@@ -125,6 +181,7 @@ uint32_t Psx::Guest(uint32_t pc, uint32_t a0, uint32_t a1) { // a routine of the
         if (const NativeFn f = Find(cpu.pc)) { cpu.depth = 0; if (g_instead) g_instead(cpu); else f(cpu); }
         else if (p == 0xA0 || p == 0xB0 || p == 0xC0) Bios(static_cast<char>('A' + ((p >> 4) - 10)), cpu.r[9] & 0xFF);
         else if (p - 0x9000 < 0x1000) cpu.pc = cpu.r[31];
+        else if (p >= 0x10000 && p < 0x200000 && !(p & 3)) { if (walked++ < 200) Say("not translated: %08X (from %08X)", cpu.pc, cpu.r[31]); Walk(cpu); }
         else { stopped = true; why = "an interrupt's routine went astray"; }
         if (cpu.cycles > limit) stopped = true, why = "an interrupt's routine did not end";
     }
@@ -176,6 +233,14 @@ void Psx::Bios(char table, uint32_t fn) {
     case 0x019: { uint32_t i = 0; for (uint32_t c = 1; c; i++) c = R8(cpu, a1 + i), W8(cpu, a0 + i, c); v = a0; break; } // strcpy
     case 0x02A: for (uint32_t i = 0; i < a2; i++) W8(cpu, a0 + i, R8(cpu, a1 + i)); v = a0; break; // memcpy
     case 0x02B: for (uint32_t i = 0; i < a2; i++) W8(cpu, a0 + i, a1); v = a0; break; // memset
+    case 0x017: case 0x018: { uint32_t n = fn == 0x18 ? a2 : ~0u; if (!a0 || !a1) { v = a0 == a1 ? 0 : a0 ? 1 : ~0u; break; } for (uint32_t i = 0; i < n; i++) { const uint32_t x = R8(cpu, a0 + i), y = R8(cpu, a1 + i); if (x != y) { v = x - y; break; } if (!x) break; } break; } // strcmp, strncmp
+    case 0x015: { uint32_t i = 0, k = 0; while (R8(cpu, a0 + i)) i++; for (uint32_t c = 1; c; k++) c = R8(cpu, a1 + k), W8(cpu, a0 + i + k, c); v = a0; break; } // strcat
+    case 0x01A: { uint32_t c = 1; for (uint32_t i = 0; i < a2; i++) { if (c) c = R8(cpu, a1 + i); W8(cpu, a0 + i, c); } v = a0; break; } // strncpy
+    case 0x01B: while (R8(cpu, a0 + v)) v++; break; // strlen
+    case 0x028: for (uint32_t i = 0; i < a1; i++) W8(cpu, a0 + i, 0); v = a0; break; // bzero
+    case 0x02D: for (uint32_t i = 0; i < a2 && !v; i++) v = R8(cpu, a0 + i) - R8(cpu, a1 + i); break; // memcmp
+    case 0x02F: m_rand = m_rand * 0x41C64E6D + 0x3039, v = m_rand >> 16 & 0x7FFF; break; // rand
+    case 0x030: m_rand = a0; break; // srand
     case 0x039: case 0x044: case 0x070: case 0x072: break; // InitHeap, FlushCache, _bu_init, CdRemove
     case 0x03F: { std::string s = Str(a0); while (!s.empty() && s.back() == '\n') s.pop_back(); Say("the game says: %s (%08X %08X %08X)", s.c_str(), a1, a2, r[7]); break; }
     case 0x049: Gp0(a0); break;
@@ -256,8 +321,9 @@ int Psx::CardFind(const char *n) { for (int i = 1; i < 16; i++) if (card[i * 128
 uint32_t Psx::In(uint32_t a, int size) {
     a &= 0x1FFFFFFF;
     cpu.cycles += 2;
+    if (m_sioAt | m_ackAt) SioNow();
     switch (a & ~3u) {
-    case 0x1F801040: if (size > 1 || !(a & 3)) { m_sioStat &= ~2; return m_sioData | 0xFFFFFF00u * (size > 1 ? 0 : 0); } break;
+    case 0x1F801040: if (!(a & 3)) { m_sioStat &= ~2; return m_sioData; } break;
     case 0x1F801044: return m_sioStat;
     case 0x1F801048: return (a & 2) ? m_sioCtrl : m_sioMode;
     case 0x1F80104C: return m_sioBaud;
@@ -284,7 +350,7 @@ void Psx::Out(uint32_t a, uint32_t v, int size) {
     a &= 0x1FFFFFFF;
     switch (a & ~3u) {
     case 0x1F801040: SioByte(static_cast<uint8_t>(v)); return;
-    case 0x1F801048: if (a & 2) { m_sioCtrl = static_cast<uint16_t>(v); if (v & 0x10) m_sioStat &= ~0x208; if (v & 0x40) m_sioCtrl = 0, m_sioStat = 5; if (!(v & 2)) m_sioState = 0; } else { m_sioMode = static_cast<uint16_t>(v); if (size == 4) Out(a + 2, v >> 16, 2); } return;
+    case 0x1F801048: if (a & 2) { m_sioCtrl = static_cast<uint16_t>(v); if (v & 0x10) m_sioStat &= ~0x208; if (v & 0x40) m_sioCtrl = 0, m_sioStat = 5, m_sioAt = m_ackAt = 0; if (!(v & 2)) m_sioState = 0; } else { m_sioMode = static_cast<uint16_t>(v); if (size == 4) Out(a + 2, v >> 16, 2); } return;
     case 0x1F80104C: m_sioBaud = static_cast<uint16_t>(v); return;
     case 0x1F801070: m_istat &= v; return;
     case 0x1F801074: m_imask = v & 0x7FF; if (Pending()) cpu.budget = 0; return;
@@ -354,24 +420,44 @@ void Psx::Dma(int ch) {
         } else if (c & 1) { while (n) { if (step == 4) { const uint32_t k = Load(a, n); n -= k, a = (a + k * 4) & 0x1FFFFC, cpu.cycles += k; if (!n) break; } Gp0(L32(ram + a)), cpu.cycles++, n--, a = (a + static_cast<uint32_t>(step)) & 0x1FFFFC; } }
         else for (; n; n--, a = (a + static_cast<uint32_t>(step)) & 0x1FFFFC) P32(ram + a, GpuRead()), cpu.cycles++;
         DmaDone(2); return;
-    case 3: for (; n; n--, a = (a + 4) & 0x1FFFFC) { uint32_t v = 0; for (int i = 0; i < 4; i++) v |= static_cast<uint32_t>(cd.dat < cd.data.size() ? cd.data[cd.dat++] : 0) << i * 8; P32(ram + a, v); cpu.cycles += 4; } DmaDone(3); return;
+    case 3: { const uint32_t words = n; for (; n; n--, a = (a + 4) & 0x1FFFFC) { uint32_t v = 0; for (int i = 0; i < 4; i++) v |= static_cast<uint32_t>(cd.dat < cd.data.size() ? cd.data[cd.dat++] : 0) << i * 8; P32(ram + a, v); cpu.cycles += 4; } Loaded(m_madr[3] & 0x1FFFFC, words * 4); DmaDone(3); return; }
     case 4: Sound(Now()); SpuDma(a, n, c & 1); cpu.cycles += n; DmaDone(4); return;
     case 6: for (; n; n--, a = (a - 4) & 0x1FFFFC) P32(ram + a, n == 1 ? 0xFFFFFF : (a - 4) & 0x1FFFFF), cpu.cycles++; DmaDone(6); return;
     default: DmaDone(ch); return;
     }
 }
 
-// ---- the controllers, a byte at a time ----
+// ---- the controllers, a byte at a time: a DualShock, its light off until the game asks (its buttons then come after 0x73) ----
 void Psx::SioByte(uint8_t v) {
-    m_sioData = 0xFF; m_sioStat |= 7;
-    const int port = m_sioCtrl >> 13 & 1; bool ack = false;
+    SioNow();
+    m_sioStat &= ~2; m_sioData = 0xFF;
     if (!(m_sioCtrl & 2)) return;
-    if (m_sioState == 0) { if (v == 1 && plugged[port]) m_sioState = 1, ack = true; else m_sioState = 99; }
-    else if (m_sioState == 1) { if (v == 0x42) m_sioData = 0x41, m_sioState = 2, ack = true; else m_sioState = 99; }
-    else if (m_sioState == 2) m_sioData = 0x5A, m_sioState = 3, ack = true;
-    else if (m_sioState == 3) m_sioData = static_cast<uint8_t>(pads[port]), m_sioState = 4, ack = true;
-    else if (m_sioState == 4) m_sioData = static_cast<uint8_t>(pads[port] >> 8), m_sioState = 99;
-    if (ack && (m_sioCtrl & 0x1000)) m_sioStat |= 0x200, Irq(7);
+    const int port = m_sioCtrl >> 13 & 1; Pad &p = m_pads[port]; bool ack = false; uint8_t o = 0xFF; const int at = m_sioState;
+    if (at == 0) { if (v == 1 && plugged[port]) ack = true; }
+    else if (at == 1) {
+        p.cmd = v, p.n = 0; const bool full = p.config || p.analog; p.len = p.config ? 6 : p.analog ? 6 : 2;
+        o = p.config ? 0xF3 : p.analog ? 0x73 : 0x41; ack = v == 0x42 || v == 0x43 || (p.config && v >= 0x40 && v < 0x50); (void)full;
+        std::memset(p.out, 0, sizeof p.out);
+        if (v == 0x42 || (v == 0x43 && !p.config)) p.out[0] = static_cast<uint8_t>(pads[port]), p.out[1] = static_cast<uint8_t>(pads[port] >> 8), std::memset(p.out + 2, 0x80, 4);
+        else if (v == 0x45) { const uint8_t r[6] = {1, 2, p.analog, 2, 1, 0}; std::memcpy(p.out, r, 6); }
+        else if (v == 0x47) { const uint8_t r[6] = {0, 0, 2, 0, 1, 0}; std::memcpy(p.out, r, 6); }
+        else if (v == 0x4D) std::memcpy(p.out, p.map, 6);
+    } else if (at == 2) o = 0x5A, ack = true;
+    else if (at - 3 < p.len) {
+        const int i = at - 3; o = p.out[i]; ack = i + 1 < p.len;
+        if (p.cmd == 0x43 && i == 0) p.next = v == 1; else if (p.cmd == 0x44 && i == 0 && v < 2) p.analog = v;
+        else if (p.cmd == 0x4D) p.map[i] = v;
+        else if (i == 0 && p.cmd == 0x46) { const uint8_t r[2][6] = {{0, 0, 1, 2, 0, 10}, {0, 0, 1, 1, 1, 20}}; std::memcpy(p.out, r[v & 1], 6); }
+        else if (i == 0 && p.cmd == 0x4C) p.out[3] = v ? 7 : 4;
+        if (i + 1 == p.len && p.cmd == 0x43) p.config = p.next;
+    }
+    m_sioState = ack ? at + 1 : 99;
+    const uint32_t byte = 8u * std::max<uint32_t>(m_sioBaud, 16);
+    m_sioStat &= ~4; m_sioIn = o; m_sioAt = Now() + byte, m_ackAt = ack ? m_sioAt + 200 : 0; Plan(kSio, byte + 200);
+}
+void Psx::SioNow() { // (what has come by now: looked at whenever it matters, for the game waits for it with interrupts off)
+    if (m_sioAt && Now() >= m_sioAt) m_sioAt = 0, m_sioData = m_sioIn, m_sioStat |= 7;
+    if (m_ackAt && Now() >= m_ackAt) { m_ackAt = 0; if (m_sioCtrl & 0x1000) m_sioStat |= 0x200, Irq(7); }
 }
 
 // ---- the CD drive ----
